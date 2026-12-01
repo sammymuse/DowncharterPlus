@@ -24,6 +24,8 @@ import tempfile
 import shutil
 import hashlib
 import stat
+import json
+import zipfile
 from dataclasses import dataclass
 
 from . import ps3build as _ps3
@@ -628,41 +630,130 @@ def _encoded_entry_digest(path: str, offset: int, size: int, cancel=None) -> str
     return digest.hexdigest()
 
 
-def restore_sng(path: str) -> bool:
-    """Atomically restore `<path>.bak.sng` over the processed package."""
-    backup = path + ".bak.sng"
-    if not os.path.isfile(backup):
-        return False
-    directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".sng-restore-", suffix=".tmp", dir=directory)
+def _chart_backup_path(path: str, backup_dir: str | None) -> str:
+    """Stable, collision-safe sidecar name for one source package."""
+    canonical = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    suffix = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    root = os.path.abspath(os.path.expanduser(backup_dir)) if backup_dir else os.path.dirname(os.path.abspath(path))
+    return os.path.join(root, f"{suffix}.chartbak")
+
+
+def backup_chart_sng(path: str, backup_dir: str | None = None, cancel=None) -> str | None:
+    """Save only the embedded notes.chart/notes.mid plus package identity metadata.
+
+    The first backup is immutable: repeated processing keeps the original chart.
+    """
+    with open(path, "rb") as f:
+        index = _read_index(f)
+    entry = next((e for e in index.entries if e[0].lower() in ("notes.chart", "notes.mid")), None)
+    if entry is None:
+        return None
+    destination = _chart_backup_path(path, backup_dir)
+    if os.path.isfile(destination):
+        _load_chart_backup(destination, path)
+        return destination
+    if cancel is not None and cancel.is_set(): raise InterruptedError("SNG backup cancelled")
+    name, size, offset = entry
+    # Decode the selected chart into a temporary file, then atomically publish a
+    # compact archive containing no package media or unrelated assets.
+    root = os.path.dirname(destination)
+    os.makedirs(root, exist_ok=True)
+    fd, tmpchart = tempfile.mkstemp(prefix=".sng-chart-", suffix=".tmp", dir=root)
+    os.close(fd)
+    fd, tmparchive = tempfile.mkstemp(prefix=".sng-backup-", suffix=".tmp", dir=root)
     os.close(fd)
     try:
-        shutil.copy2(backup, tmp)
-        with open(tmp, "rb") as f: _read_index(f)
-        os.replace(tmp, path)
+        _decode_entry(path, entry, index.xor_mask, tmpchart, cancel)
+        chart_digest = hashlib.sha256()
+        with open(tmpchart, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                if cancel is not None and cancel.is_set(): raise InterruptedError("SNG backup cancelled")
+                chart_digest.update(chunk)
+        manifest = {
+            "format": 1,
+            "source": os.path.normcase(os.path.realpath(os.path.abspath(path))),
+            "entry": name,
+            "chart_sha256": chart_digest.hexdigest(),
+        }
+        with zipfile.ZipFile(tmparchive, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False,
+                                                     separators=(",", ":")))
+            zf.write(tmpchart, "chart.bin")
+        # A competing backup creator may have won; never overwrite its original.
+        try:
+            # Same-directory hard link publishes atomically without replacing a
+            # first backup if two processing jobs race to create it.
+            os.link(tmparchive, destination)
+        except FileExistsError:
+            _load_chart_backup(destination, path)
+            return destination
+        return destination
+    finally:
+        for candidate in (tmpchart, tmparchive):
+            if os.path.exists(candidate): os.unlink(candidate)
+
+
+def _load_chart_backup(backup: str, path: str) -> tuple[dict, bytes]:
+    """Validate sidecar structure, source binding, and chart integrity."""
+    try:
+        with zipfile.ZipFile(backup, "r") as zf:
+            if set(zf.namelist()) != {"manifest.json", "chart.bin"}:
+                raise ValueError("invalid chart backup contents")
+            manifest = json.loads(zf.read("manifest.json"))
+            chart = zf.read("chart.bin")
+    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid chart backup") from exc
+    expected_source = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    if manifest.get("format") != 1 or manifest.get("source") != expected_source:
+        raise ValueError("chart backup belongs to a different SNG package")
+    if manifest.get("entry", "").lower() not in ("notes.chart", "notes.mid"):
+        raise ValueError("invalid chart backup entry")
+    if hashlib.sha256(chart).hexdigest() != manifest.get("chart_sha256"):
+        raise ValueError("chart backup integrity check failed")
+    return manifest, chart
+
+
+def restore_chart_sng(path: str, backup_dir: str | None = None, cancel=None) -> bool:
+    """Restore the backed up notes entry while streaming all other entries unchanged."""
+    backup = _chart_backup_path(path, backup_dir)
+    if not os.path.isfile(backup):
+        return False
+    if cancel is not None and cancel.is_set(): raise InterruptedError("SNG restore cancelled")
+    manifest, chart = _load_chart_backup(backup, path)
+    with open(path, "rb") as f:
+        index = _read_index(f)
+    name = manifest.get("entry")
+    entry_map = {n: (n, size, offset) for n, size, offset in index.entries}
+    if name not in entry_map:
+        raise ValueError("backed up chart entry is missing")
+    sources: dict[str, str | bytes | _PackedEntryRef] = {}
+    for entry_name, size, offset in index.entries:
+        sources[entry_name] = chart if entry_name == name else _PackedEntryRef(path, offset, size)
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, candidate = tempfile.mkstemp(prefix=".sng-chart-restore-", suffix=".tmp", dir=directory)
+    os.close(fd)
+    try:
+        _pack_sng_paths(index.metadata, sources, candidate, index.xor_mask, cancel)
+        with open(candidate, "rb") as f:
+            restored = _read_index(f)
+        if (restored.metadata != index.metadata
+                or [e[0] for e in restored.entries] != [e[0] for e in index.entries]):
+            raise ValueError("restored SNG structure changed unexpectedly")
+        for before, after in zip(index.entries, restored.entries):
+            if before[0] == name:
+                continue
+            if (_encoded_entry_digest(path, before[2], before[1], cancel)
+                    != _encoded_entry_digest(candidate, after[2], after[1], cancel)):
+                raise ValueError(f"restored SNG asset validation failed: {before[0]}")
+        target = next((e for e in restored.entries if e[0] == name), None)
+        if not target or _decoded_entry_digest(candidate, target, index.xor_mask, cancel) != manifest["chart_sha256"]:
+            raise ValueError("restored chart failed validation")
+        if cancel is not None and cancel.is_set(): raise InterruptedError("SNG restore cancelled")
+        os.chmod(candidate, stat.S_IMODE(os.stat(path).st_mode))
+        os.replace(candidate, path)
         return True
     finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-
-
-def _atomic_backup(source: str, destination: str, cancel=None) -> None:
-    """Create a complete backup before publishing it; never leave a partial .bak."""
-    directory = os.path.dirname(os.path.abspath(destination))
-    fd, tmp = tempfile.mkstemp(prefix=".sng-backup-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
-            while True:
-                if cancel is not None and cancel.is_set(): raise InterruptedError
-                chunk = src.read(1024 * 1024)
-                if not chunk: break
-                out.write(chunk)
-            out.flush()
-            os.fsync(out.fileno())
-        shutil.copystat(source, tmp)
-        with open(tmp, "rb") as f: _read_index(f)
-        os.replace(tmp, destination)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
+        if os.path.exists(candidate): os.unlink(candidate)
 
 
 def _merge_generated_difficulties(source_path: str, processed_path: str,
@@ -845,11 +936,11 @@ def _append_chart_difficulties(chart_path: str, processed_mid: str,
 
 def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
                 do_expert_plus: bool = True, threshold_ms: float = 125.0,
-                cancel=None, backup: bool = True) -> dict:
+                cancel=None, backup: bool = True, backup_dir: str | None = None) -> dict:
     """Add selected missing MIDI difficulties in one SNG, preserving every other entry.
 
-    The original is retained as `.bak.sng`; replacement occurs only after the
-    rebuilt package passes structural validation. Media is copied in chunks.
+    Only the embedded notes entry is retained in a compact sidecar; replacement
+    occurs only after the rebuilt package passes structural validation. Media is copied in chunks.
     """
     log = log_fn or _noop_log
     if cancel is not None and cancel.is_set(): return {"status": "cancelled"}
@@ -962,10 +1053,10 @@ def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
                         raise ValueError("rebuilt SNG MIDI validation failed")
                 mido.MidiFile(midi_tmp)
             if cancel is not None and cancel.is_set(): return {"status": "cancelled"}
-            backup_path = path + ".bak.sng"
-            if backup and not os.path.exists(backup_path):
+            backup_path = None
+            if backup:
                 try:
-                    _atomic_backup(path, backup_path, cancel)
+                    backup_path = backup_chart_sng(path, backup_dir, cancel)
                 except InterruptedError:
                     return {"status": "cancelled"}
             if cancel is not None and cancel.is_set(): return {"status": "cancelled"}
@@ -975,4 +1066,4 @@ def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
             if os.path.exists(candidate): os.unlink(candidate)
     log("  ✓ SNG updated atomically\n", "ok")
     return {"status": "processed", "generated_diffs": list(diffs_to_gen),
-            "backup_path": path + ".bak.sng" if backup else None, "stats": stats}
+            "backup_path": backup_path if backup else None, "stats": stats}

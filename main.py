@@ -277,6 +277,7 @@ class App(tk.Tk):
         self._do_vocal_sep   = tk.BooleanVar(value=cfg.get("vocal_sep", True))
         self._do_sng         = tk.BooleanVar(value=cfg.get("process_sng", True))
         self._do_sng_backup  = tk.BooleanVar(value=cfg.get("backup_sng", True))
+        self._sng_backup_dir = tk.StringVar(value=cfg.get("sng_backup_dir", "") or "")
         self._pp_style       = tk.StringVar(value=cfg.get("pp_style", "authored"))  # hidden (no GUI widget, settings.json only)
         # ── Convert tab (native PS3 package generation) ──
         self._conv_folder = cfg.get("conv_folder", "") or ""
@@ -291,6 +292,7 @@ class App(tk.Tk):
                     self._do_drum_anim,
                     self._do_hide_bg, self._do_lipsync, self._do_lipsync_trk,
                     self._do_vocal_sep, self._do_sng, self._do_sng_backup,
+                    self._sng_backup_dir,
                     self._pp_style,
                     self._conv_pedal, self._do_sng_preserve_dirs):
             var.trace_add("write", lambda *_: self._save_settings())
@@ -406,8 +408,23 @@ class App(tk.Tk):
                   self._do_vocal_sep, color=RED, width=520, height=28).pack(anchor="w", pady=(0, 6))
         CheckTile(p_ctrl, "Process native .sng packages",
                   self._do_sng, color=RED, width=360, height=28).pack(anchor="w", pady=(0, 6))
-        CheckTile(p_ctrl, "Back up original .sng before processing",
+        CheckTile(p_ctrl, "Back up SNG charts before processing",
                   self._do_sng_backup, color=RED, width=440, height=28).pack(anchor="w", pady=(0, 6))
+        backup_row = tk.Frame(p_ctrl, bg=BG)
+        backup_row.pack(fill="x", pady=(0, 6))
+        tk.Label(backup_row, text="SNG backup folder  (chart data only)",
+                 font=(MONO, 8), fg=FG3, bg=BG).pack(anchor="w")
+        backup_path_row = tk.Frame(backup_row, bg=BG)
+        backup_path_row.pack(fill="x", pady=(3, 0))
+        self._sng_backup_dir_lbl = tk.Label(
+            backup_path_row, text=self._short_path(self._sng_backup_dir.get()) or "(default: beside each SNG)",
+            font=(MONO, 8), fg=FG2 if self._sng_backup_dir.get() else FG3,
+            bg=SURF2, anchor="w", padx=8, pady=5, width=48)
+        self._sng_backup_dir_lbl.pack(side="left", fill="x", expand=True)
+        StyledButton(backup_path_row, "  CHOOSE…", self._pick_sng_backup_dir,
+                     width=100, height=28).pack(side="right", padx=(8, 0))
+        StyledButton(backup_path_row, "RESET", self._reset_sng_backup_dir,
+                     width=62, height=28).pack(side="right", padx=(6, 0))
 
         tk.Frame(p_ctrl, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
         btn_row = tk.Frame(p_ctrl, bg=BG)
@@ -488,6 +505,7 @@ class App(tk.Tk):
             "vocal_sep":     bool(self._do_vocal_sep.get()),
             "process_sng":   bool(self._do_sng.get()),
             "backup_sng":    bool(self._do_sng_backup.get()),
+            "sng_backup_dir": self._sng_backup_dir.get(),
             "pp_style":      self._pp_style.get(),
             "conv_folder":        self._conv_folder,
             "conv_out":           self._conv_out,
@@ -563,6 +581,25 @@ class App(tk.Tk):
         sng_extra = f" · {n_sng} .sng" if n_sng else ""
         self._plog(f"Folder: {folder}\n  {n_mid} MIDI file(s){extra}{sng_extra}\n\n", "info")
 
+    @staticmethod
+    def _short_path(path):
+        return path if len(path) <= 52 else "…" + path[-50:]
+
+    def _pick_sng_backup_dir(self):
+        initial = self._sng_backup_dir.get() or self._folder or os.path.expanduser("~")
+        folder = filedialog.askdirectory(title="SNG chart backup folder", initialdir=initial)
+        if not folder:
+            return
+        self._sng_backup_dir.set(folder)
+        self._sng_backup_dir_lbl.config(text=self._short_path(folder), fg=FG2)
+        self._save_settings()
+
+    def _reset_sng_backup_dir(self):
+        self._sng_backup_dir.set("")
+        self._sng_backup_dir_lbl.config(
+            text="(default: beside each SNG)", fg=FG3)
+        self._save_settings()
+
     def _run_convert(self):
         if not self._folder: return
         ms    = float(self._threshold_ms.get())
@@ -574,12 +611,15 @@ class App(tk.Tk):
         lipsync_trk = self._do_lipsync_trk.get()
         vocal_sep = self._do_vocal_sep.get()
         pp_style = self._pp_style.get()
+        sng_backup_dir = self._sng_backup_dir.get() or None
+        backup_sng = self._do_sng_backup.get()
+        do_sng = self._do_sng.get()
         diffs = [d for d, v in [("hard", self._do_hard),
                                   ("medium", self._do_medium),
                                   ("easy", self._do_easy)] if v.get()]
         if (not xp and not diffs and not venue and not lipsync
                 and not lipsync_trk and not hide_bg and not drum_anim
-                and not vocal_sep):
+                and not vocal_sep and not do_sng):
             self._plog("⚠  Nothing selected.\n", "warn"); return
 
         self._plog("── PROCESS ──────────────────────────────\n", "head")
@@ -606,8 +646,9 @@ class App(tk.Tk):
                                export_venue=self._do_export_venue.get(),
                                pp_style=pp_style,
                                do_vocal_sep=vocal_sep,
-                               do_sng=self._do_sng.get(),
-                               backup_sng=self._do_sng_backup.get(),
+                               do_sng=do_sng,
+                               backup_sng=backup_sng,
+                               sng_backup_dir=sng_backup_dir,
                                cancel=self._cancel,
                                status_fn=lambda t: self._pstatus(f"Processing:  {t}"),
                                done_fn=lambda ok, err, tot: self._pstatus(
@@ -641,6 +682,7 @@ class App(tk.Tk):
 
     def _run_revert(self):
         if not self._folder: return
+        sng_backup_dir = self._sng_backup_dir.get() or None
         self._plog("── REVERT ───────────────────────────────\n", "head")
         self._btn_conv.set_enabled(False); self._btn_rev.set_enabled(False)
         self._cancel.clear()
@@ -650,6 +692,7 @@ class App(tk.Tk):
         def task():
             try:
                 revert_folder(self._folder, self._plog, cancel=self._cancel,
+                              sng_backup_dir=sng_backup_dir,
                               status_fn=lambda t: self._pstatus(f"Reverting:  {t}"),
                               done_fn=lambda n: self._pstatus(
                                   f"Reverted:  {n} file(s)"))

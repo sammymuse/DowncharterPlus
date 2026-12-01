@@ -124,7 +124,9 @@ def test_midi_sng_generates_missing_difficulties_and_keeps_nested_assets(tmp_pat
     assert output.files["song.ogg"] == b"audio"
     assert output.files["nested/credits.txt"] == b"credit data"
     assert output.files["unknown.bin"] == b"opaque"
-    assert (tmp_path / "sparse.sng.bak.sng").is_file()
+    assert result["backup_path"]
+    assert (tmp_path / "sparse.sng.bak.sng").exists() is False
+    assert __import__("os").path.isfile(result["backup_path"])
     generated = mido.MidiFile(file=__import__("io").BytesIO(output.files["notes.mid"]))
     for part in ("PART GUITAR", "PART DRUMS"):
         tr = next(t for t in generated.tracks if (t.name or "").upper() == part)
@@ -306,7 +308,7 @@ def test_candidate_corruption_is_rejected_before_replace_or_backup(tmp_path, mon
     with pytest.raises(ValueError, match="SNG|Sng|section|identifier|magic"):
         sng.process_sng(str(path), ["Easy"])
     assert path.read_bytes() == original
-    assert not (tmp_path / "candidate-corrupt.sng.bak.sng").exists()
+    assert not list(tmp_path.glob("*.chartbak"))
 
 
 def test_process_sng_cancellation_before_work_is_non_destructive(tmp_path, monkeypatch):
@@ -318,7 +320,7 @@ def test_process_sng_cancellation_before_work_is_non_destructive(tmp_path, monke
     monkeypatch.setattr(processor, "process_midi", lambda *a, **k: pytest.fail("must cancel"))
     assert sng.process_sng(str(path), ["Easy"], cancel=cancel) == {"status": "cancelled"}
     assert path.read_bytes() == original
-    assert not (tmp_path / "cancel.sng.bak.sng").exists()
+    assert not list(tmp_path.glob("*.chartbak"))
 
 
 def test_process_sng_cancellation_after_processing_does_not_commit(tmp_path, monkeypatch):
@@ -336,15 +338,4 @@ def test_process_sng_cancellation_after_processing_does_not_commit(tmp_path, mon
     monkeypatch.setattr(processor, "process_midi", process)
     assert sng.process_sng(str(path), ["Easy"], cancel=cancel) == {"status": "cancelled"}
     assert path.read_bytes() == original
-    assert not (tmp_path / "late-cancel.sng.bak.sng").exists()
-
-
-def test_restore_sng_restores_original_package(tmp_path):
-    path = tmp_path / "restore.sng"
-    _package(path)
-    original = path.read_bytes()
-    path.write_bytes(b"new package")
-    (tmp_path / "restore.sng.bak.sng").write_bytes(original)
-    assert sng.restore_sng(str(path)) is True
-    assert path.read_bytes() == original
-    assert sng.restore_sng(str(tmp_path / "missing.sng")) is False
+    assert not list(tmp_path.glob("*.chartbak"))

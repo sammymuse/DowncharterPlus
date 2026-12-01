@@ -156,10 +156,13 @@ know before it ships.
    animations, lipsync and talkies, hide in-game background.
 3. **Process folder** — folder-based originals are backed up as `.bak.mid` / `.bak.chart`.
    For `.sng` packages, only missing selected difficulties are added; existing
-   difficulties and the other embedded files are preserved. Enable the SNG backup
-   option if you want to revert packages later.
+   difficulties and the other embedded files are preserved. The SNG backup option
+   saves only the original embedded chart, not the audio or other package files.
+   Choose a backup folder to keep these small backups together, or use the default
+   location beside each package. Keep the same backup folder selected when reverting.
 4. **Convert** — pick PS3 folder, CON or `.sng` and the pedal variant (1×/2×).
-5. Changed your mind? **Revert** restores the originals.
+5. Changed your mind? **Revert** restores the originals. For an SNG, it restores
+   the chart inside the current package and retains the other embedded files.
 
 ---
 

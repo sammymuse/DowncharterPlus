@@ -11,7 +11,7 @@ def test_find_sngs_recurses_and_excludes_backups(tmp_path):
     nested.mkdir(parents=True)
     first = tmp_path / "top.SNG"
     second = nested / "song.sng"
-    backup = nested / "song.bak.sng"
+    backup = nested / "song.chartbak"
     for path in (first, second, backup):
         path.write_bytes(b"pkg")
 
@@ -34,7 +34,8 @@ def test_process_folder_combines_midi_and_sng_progress_and_backup_choice(
     observed = {}
 
     def fake_sng(path, diffs, **kwargs):
-        observed.update(path=path, diffs=diffs, backup=kwargs["backup"])
+        observed.update(path=path, diffs=diffs, backup=kwargs["backup"],
+                        backup_dir=kwargs["backup_dir"])
         return {"status": "processed"}
 
     monkeypatch.setattr(processor, "process_midi", fake_midi)
@@ -46,25 +47,34 @@ def test_process_folder_combines_midi_and_sng_progress_and_backup_choice(
         status_fn=statuses.append,
         done_fn=lambda ok, errors, total: completed.append((ok, errors, total)),
         backup_sng=False,
+        sng_backup_dir=str(tmp_path / "originals"),
     )
 
     assert statuses == ["1/2  track.mid", "2/2  nested/track.sng"]
     assert completed == [(2, 0, 2)]
-    assert observed == {"path": str(package), "diffs": ["hard"], "backup": False}
+    assert observed == {"path": str(package), "diffs": ["hard"], "backup": False,
+                        "backup_dir": str(tmp_path / "originals")}
 
 
-def test_revert_folder_restores_uppercase_sng_filename(tmp_path):
+def test_revert_folder_restores_chart_without_replacing_other_assets(tmp_path):
     original = tmp_path / "My Song.SNG"
-    backup = tmp_path / "My Song.SNG.bak.sng"
-    original.write_bytes(b"processed package")
-    backup.write_bytes(sng.pack_sng([], {"asset.txt": b"original package"}))
+    backup_dir = tmp_path / "originals"
+    chart_before = b"original chart"
+    original.write_bytes(sng.pack_sng([("name", "song")], {
+        "notes.chart": chart_before, "song.ogg": b"audio", "cover.png": b"art"}))
+    sng.backup_chart_sng(str(original), backup_dir=str(backup_dir))
+    original.write_bytes(sng.pack_sng([("name", "song")], {
+        "notes.chart": b"processed chart", "song.ogg": b"audio", "cover.png": b"art"}))
 
     reverted = []
     processor.revert_folder(
-        str(tmp_path), _quiet_log,
+        str(tmp_path), _quiet_log, sng_backup_dir=str(backup_dir),
         done_fn=reverted.append,
     )
 
     assert reverted == [1]
-    assert original.read_bytes() == backup.read_bytes()
+    restored = sng.read_sng(str(original))
+    assert restored.files["notes.chart"] == chart_before
+    assert restored.files["song.ogg"] == b"audio"
+    assert restored.files["cover.png"] == b"art"
 

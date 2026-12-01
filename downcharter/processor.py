@@ -1359,11 +1359,11 @@ def find_charts(folder: str) -> list[str]:
 
 
 def find_sngs(folder: str) -> list[str]:
-    """Find native YARG/Clone Hero packages recursively, excluding backups."""
+    """Find native YARG/Clone Hero packages recursively."""
     result = []
     for root, _, files in os.walk(folder):
         for f in files:
-            if f.lower().endswith(".sng") and not f.lower().endswith(".bak.sng"):
+            if f.lower().endswith(".sng"):
                 result.append(os.path.join(root, f))
     return sorted(result)
 
@@ -1448,6 +1448,7 @@ def process_folder(
     done_fn: Callable[[int, int, int], Any] | None = None,
     do_sng: bool = True,
     backup_sng: bool = True,
+    sng_backup_dir: str | None = None,
 ) -> None:
     # Hide in-game background images (background.png/jpg → .bak) - Venue sub-option.
     if do_hide_bg:
@@ -1604,7 +1605,8 @@ def process_folder(
                 result = process_sng(path, diffs_to_gen, log_fn=log_fn,
                                      do_expert_plus=do_expert_plus,
                                      threshold_ms=threshold_ms, cancel=cancel,
-                                     backup=backup_sng)
+                                     backup=backup_sng,
+                                     backup_dir=sng_backup_dir)
                 state = result.get("status")
                 if state == "cancelled":
                     break
@@ -1710,9 +1712,19 @@ def export_venue_to_mid(mid_path: str, dst_path: str | None = None) -> str | Non
 def revert_folder(folder: str, log_fn,
                   cancel: object | None = None,
                   status_fn: Callable[[str], Any] | None = None,
-                  done_fn: Callable[[int], Any] | None = None) -> None:
+                  done_fn: Callable[[int], Any] | None = None,
+                  sng_backup_dir: str | None = None) -> None:
     reverted = 0
-    for root, _, files in os.walk(folder):
+    chart_restored: set[str] = set()
+    backup_root = (os.path.normcase(os.path.realpath(os.path.abspath(sng_backup_dir)))
+                   if sng_backup_dir else None)
+    scan_root = os.path.normcase(os.path.realpath(os.path.abspath(folder)))
+    for root, dirs, files in os.walk(folder):
+        # A user may choose a backup folder inside the song tree. Keep it out
+        # of traversal so its artifacts are never treated as source content.
+        if backup_root and backup_root != scan_root:
+            dirs[:] = [d for d in dirs if os.path.normcase(os.path.realpath(
+                os.path.join(root, d))) != backup_root]
         if cancel is not None and cancel.is_set():
             log_fn("\n  ⚡ Cancelled by user.\n", "warn")
             break
@@ -1779,16 +1791,19 @@ def revert_folder(folder: str, log_fn,
                     log_fn(f"  ↩ {os.path.relpath(original, folder)}\n", "ok")
                 except Exception as e:
                     log_fn(f"  ✗ {f}: {e}\n", "err")
-            elif f.lower().endswith(".bak.sng"):
-                backup = os.path.join(root, f)
-                original = backup[:-len(".bak.sng")]
+            elif f.lower().endswith(".sng"):
+                original = os.path.join(root, f)
+                if original in chart_restored:
+                    continue
                 try:
-                    from .sng import restore_sng
-                    if restore_sng(original):
+                    from .sng import restore_chart_sng
+                    if restore_chart_sng(original, sng_backup_dir, cancel):
+                        chart_restored.add(original)
                         reverted += 1
-                        log_fn(f"  ↩ {os.path.relpath(original, folder)}\n", "ok")
-                    else:
-                        log_fn(f"  ↷ {os.path.relpath(original, folder)}: backup unavailable\n", "warn")
+                        log_fn(f"  ↩ {os.path.relpath(original, folder)} (chart only)\n", "ok")
+                except InterruptedError:
+                    log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+                    break
                 except Exception as e:
                     log_fn(f"  ✗ {f}: {e}\n", "err")
     if reverted == 0:
