@@ -442,8 +442,9 @@ def _apply_offset(mid: mido.MidiFile, offset_s: float) -> mido.MidiFile:
     return mid
 
 
-def chart_to_midi(path: str) -> mido.MidiFile:
-    """Convert a .chart into a mido.MidiFile (RB/CH layout, highest difficulty)."""
+def chart_to_midi(path: str, all_difficulties: bool = False,
+                  apply_offset: bool = True) -> mido.MidiFile:
+    """Convert .chart to MIDI. By default use the highest tier; optionally retain all tiers."""
     meta, sections = _parse(path)
     tpb = int(meta.get("Resolution", "192"))
     mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
@@ -454,14 +455,33 @@ def chart_to_midi(path: str) -> mido.MidiFile:
     mid.tracks.append(ev_tr)
 
     for suffix, (track_name, is_drums) in _INSTRUMENTS.items():
-        key = _highest_diff(sections, suffix)
-        if not key:
+        keys = ([d + suffix for d in _DIFFS if sections.get(d + suffix)]
+                if all_difficulties else [_highest_diff(sections, suffix)])
+        keys = [k for k in keys if k]
+        if not keys:
             continue
-        lines = sections[key]
-        if is_drums:
-            mid.tracks.append(_drums_track(track_name, lines, tpb))
-        else:
-            mid.tracks.append(_guitar_track(track_name, lines, tpb))
+        if not all_difficulties:
+            lines = sections[keys[0]]
+            mid.tracks.append(_drums_track(track_name, lines, tpb) if is_drums
+                              else _guitar_track(track_name, lines, tpb))
+            continue
+        # Merge every authored tier into the normal RB pitch windows so the MIDI
+        # processor can detect and preserve populated difficulties. Marker notes
+        # (SP, solos, fills, toms, etc.) remain global; only playable gems shift.
+        diffoff = {"Expert": 0, "Hard": -12, "Medium": -24, "Easy": -36}
+        merged: list[tuple[int, mido.Message]] = []
+        for key in keys:
+            tier = key[:-len(suffix)]
+            part = _drums_track(track_name, sections[key], tpb) if is_drums else _guitar_track(track_name, sections[key], tpb)
+            tick = 0
+            for msg in part:
+                tick += msg.time
+                note = getattr(msg, "note", None)
+                if note is not None and diffoff[tier]:
+                    if (95 <= note <= 100) or (not is_drums and 101 <= note <= 102):
+                        msg = msg.copy(note=note + diffoff[tier])
+                merged.append((tick, msg.copy(time=0)))
+        mid.tracks.append(_track_from_events(track_name, merged))
 
     if voc_tr is not None:
         mid.tracks.append(voc_tr)
@@ -477,5 +497,6 @@ def chart_to_midi(path: str) -> mido.MidiFile:
         offset_s = float(meta.get("Offset", 0) or 0)
     except (TypeError, ValueError):
         offset_s = 0.0
-    _apply_offset(mid, offset_s)
+    if apply_offset:
+        _apply_offset(mid, offset_s)
     return mid

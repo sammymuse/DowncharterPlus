@@ -11,7 +11,8 @@ import json
 # Add the current folder to the path so the downcharter package can be imported
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from downcharter.processor import process_folder, revert_folder, find_midis, find_charts
+from downcharter.processor import (process_folder, revert_folder, find_midis,
+                                   find_charts, find_sngs)
 
 # ── Palette ───────────────────────────────────────────────────────────────────
 BG      = "#0a0a0a"
@@ -274,6 +275,9 @@ class App(tk.Tk):
         self._do_lipsync     = tk.BooleanVar(value=cfg.get("lipsync", True))       # talkies
         self._do_lipsync_trk = tk.BooleanVar(value=cfg.get("lipsync_track", True))   # LIPSYNC1 viseme track
         self._do_vocal_sep   = tk.BooleanVar(value=cfg.get("vocal_sep", True))
+        self._do_sng         = tk.BooleanVar(value=cfg.get("process_sng", True))
+        self._do_sng_backup  = tk.BooleanVar(value=cfg.get("backup_sng", True))
+        self._sng_backup_dir = tk.StringVar(value=cfg.get("sng_backup_dir", "") or "")
         self._pp_style       = tk.StringVar(value=cfg.get("pp_style", "authored"))  # hidden (no GUI widget, settings.json only)
         # ── Convert tab (native PS3 package generation) ──
         self._conv_folder = cfg.get("conv_folder", "") or ""
@@ -287,7 +291,8 @@ class App(tk.Tk):
                     self._do_medium, self._do_easy, self._do_venue, self._do_export_venue,
                     self._do_drum_anim,
                     self._do_hide_bg, self._do_lipsync, self._do_lipsync_trk,
-                    self._do_vocal_sep,
+                    self._do_vocal_sep, self._do_sng, self._do_sng_backup,
+                    self._sng_backup_dir,
                     self._pp_style,
                     self._conv_pedal, self._do_sng_preserve_dirs):
             var.trace_add("write", lambda *_: self._save_settings())
@@ -355,6 +360,8 @@ class App(tk.Tk):
         self._folder_lbl.pack(side="left", fill="x", expand=True)
         StyledButton(fr, "  OPEN…", self._pick_folder, width=90, height=30).pack(
             side="right", padx=(8, 0))
+        StyledButton(fr, "SHOW LOG", self._open_process_log,
+                     width=90, height=30).pack(side="right", padx=(8, 0))
 
         tk.Frame(p_ctrl, bg=BORDER, height=1).pack(fill="x", pady=(0, 10))
         self._lbl("GENERATE DIFFICULTIES  (Guitar · Bass · Keys · Drums)", p_ctrl).pack(anchor="w", pady=(0, 6))
@@ -401,6 +408,25 @@ class App(tk.Tk):
                   self._do_hide_bg, color=RED, width=360, height=28).pack(anchor="w", pady=(0, 6))
         CheckTile(p_ctrl, "Vocal separation  (MDX-NET)  (recommended for talkies)",
                   self._do_vocal_sep, color=RED, width=520, height=28).pack(anchor="w", pady=(0, 6))
+        CheckTile(p_ctrl, "Process native .sng packages",
+                  self._do_sng, color=RED, width=360, height=28).pack(anchor="w", pady=(0, 6))
+        CheckTile(p_ctrl, "Back up SNG charts before processing",
+                  self._do_sng_backup, color=RED, width=440, height=28).pack(anchor="w", pady=(0, 6))
+        backup_row = tk.Frame(p_ctrl, bg=BG)
+        backup_row.pack(fill="x", pady=(0, 6))
+        tk.Label(backup_row, text="SNG backup folder  (chart data only)",
+                 font=(MONO, 8), fg=FG3, bg=BG).pack(anchor="w")
+        backup_path_row = tk.Frame(backup_row, bg=BG)
+        backup_path_row.pack(fill="x", pady=(3, 0))
+        self._sng_backup_dir_lbl = tk.Label(
+            backup_path_row, text=self._short_path(self._sng_backup_dir.get()) or "(default: beside each SNG)",
+            font=(MONO, 8), fg=FG2 if self._sng_backup_dir.get() else FG3,
+            bg=SURF2, anchor="w", padx=8, pady=5, width=48)
+        self._sng_backup_dir_lbl.pack(side="left", fill="x", expand=True)
+        StyledButton(backup_path_row, "  CHOOSE…", self._pick_sng_backup_dir,
+                     width=100, height=28).pack(side="right", padx=(8, 0))
+        StyledButton(backup_path_row, "RESET", self._reset_sng_backup_dir,
+                     width=62, height=28).pack(side="right", padx=(6, 0))
 
         tk.Frame(p_ctrl, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
         btn_row = tk.Frame(p_ctrl, bg=BG)
@@ -479,6 +505,9 @@ class App(tk.Tk):
             "lipsync":      bool(self._do_lipsync.get()),
             "lipsync_track": bool(self._do_lipsync_trk.get()),
             "vocal_sep":     bool(self._do_vocal_sep.get()),
+            "process_sng":   bool(self._do_sng.get()),
+            "backup_sng":    bool(self._do_sng_backup.get()),
+            "sng_backup_dir": self._sng_backup_dir.get(),
             "pp_style":      self._pp_style.get(),
             "conv_folder":        self._conv_folder,
             "conv_out":           self._conv_out,
@@ -549,8 +578,29 @@ class App(tk.Tk):
         self._btn_rev.set_enabled(True)
         n_mid = len(find_midis(folder))
         n_chart = len(find_charts(folder))
+        n_sng = len(find_sngs(folder))
         extra = f" (+{n_chart} .chart)" if n_chart else ""
-        self._plog(f"Folder: {folder}\n  {n_mid} file(s){extra}\n\n", "info")
+        sng_extra = f" · {n_sng} .sng" if n_sng else ""
+        self._plog(f"Folder: {folder}\n  {n_mid} MIDI file(s){extra}{sng_extra}\n\n", "info")
+
+    @staticmethod
+    def _short_path(path):
+        return path if len(path) <= 52 else "…" + path[-50:]
+
+    def _pick_sng_backup_dir(self):
+        initial = self._sng_backup_dir.get() or self._folder or os.path.expanduser("~")
+        folder = filedialog.askdirectory(title="SNG chart backup folder", initialdir=initial)
+        if not folder:
+            return
+        self._sng_backup_dir.set(folder)
+        self._sng_backup_dir_lbl.config(text=self._short_path(folder), fg=FG2)
+        self._save_settings()
+
+    def _reset_sng_backup_dir(self):
+        self._sng_backup_dir.set("")
+        self._sng_backup_dir_lbl.config(
+            text="(default: beside each SNG)", fg=FG3)
+        self._save_settings()
 
     def _run_convert(self):
         if not self._folder: return
@@ -563,14 +613,18 @@ class App(tk.Tk):
         lipsync_trk = self._do_lipsync_trk.get()
         vocal_sep = self._do_vocal_sep.get()
         pp_style = self._pp_style.get()
+        sng_backup_dir = self._sng_backup_dir.get() or None
+        backup_sng = self._do_sng_backup.get()
+        do_sng = self._do_sng.get()
         diffs = [d for d, v in [("hard", self._do_hard),
                                   ("medium", self._do_medium),
                                   ("easy", self._do_easy)] if v.get()]
         if (not xp and not diffs and not venue and not lipsync
                 and not lipsync_trk and not hide_bg and not drum_anim
-                and not vocal_sep):
+                and not vocal_sep and not do_sng):
             self._plog("⚠  Nothing selected.\n", "warn"); return
 
+        self._open_process_log()
         self._plog("── PROCESS ──────────────────────────────\n", "head")
         if xp:    self._plog(f"  Expert+: {1000/ms:.1f} nps\n")
         if diffs: self._plog(f"  Diffs: {', '.join(diffs)}\n")
@@ -586,6 +640,7 @@ class App(tk.Tk):
         self._cancel.clear()
         self._btn_cancel.pack(side="right")
         self._btn_cancel.set_enabled(True)
+        self._set_process_popup_cancel_enabled(True)
 
         def task():
             try:
@@ -595,6 +650,9 @@ class App(tk.Tk):
                                export_venue=self._do_export_venue.get(),
                                pp_style=pp_style,
                                do_vocal_sep=vocal_sep,
+                               do_sng=do_sng,
+                               backup_sng=backup_sng,
+                               sng_backup_dir=sng_backup_dir,
                                cancel=self._cancel,
                                status_fn=lambda t: self._pstatus(f"Processing:  {t}"),
                                done_fn=lambda ok, err, tot: self._pstatus(
@@ -609,6 +667,7 @@ class App(tk.Tk):
                 self.after(0, lambda: self._btn_conv.set_enabled(True))
                 self.after(0, lambda: self._btn_rev.set_enabled(True))
                 self.after(0, lambda: self._btn_cancel.pack_forget())
+                self.after(0, lambda: self._set_process_popup_cancel_enabled(False))
                 self.after(0, self._cancel.clear)
                 self._plog("\n")
 
@@ -618,6 +677,7 @@ class App(tk.Tk):
         """Cancel the current process or revert operation."""
         self._cancel.set()
         self._btn_cancel.pack_forget()
+        self._set_process_popup_cancel_enabled(False)
         self._plog("\n  ⚡ Cancelling… (will stop after the current song)\n", "warn")
 
     def _cancel_conv(self):
@@ -628,15 +688,19 @@ class App(tk.Tk):
 
     def _run_revert(self):
         if not self._folder: return
+        self._open_process_log()
+        sng_backup_dir = self._sng_backup_dir.get() or None
         self._plog("── REVERT ───────────────────────────────\n", "head")
         self._btn_conv.set_enabled(False); self._btn_rev.set_enabled(False)
         self._cancel.clear()
         self._btn_cancel.pack(side="right")
         self._btn_cancel.set_enabled(True)
+        self._set_process_popup_cancel_enabled(True)
 
         def task():
             try:
                 revert_folder(self._folder, self._plog, cancel=self._cancel,
+                              sng_backup_dir=sng_backup_dir,
                               status_fn=lambda t: self._pstatus(f"Reverting:  {t}"),
                               done_fn=lambda n: self._pstatus(
                                   f"Reverted:  {n} file(s)"))
@@ -649,6 +713,7 @@ class App(tk.Tk):
                 self.after(0, lambda: self._btn_conv.set_enabled(True))
                 self.after(0, lambda: self._btn_rev.set_enabled(True))
                 self.after(0, lambda: self._btn_cancel.pack_forget())
+                self.after(0, lambda: self._set_process_popup_cancel_enabled(False))
                 self.after(0, self._cancel.clear)
                 self._plog("\n")
 
@@ -1034,7 +1099,81 @@ class App(tk.Tk):
 
     def _pstatus(self, text):
         """Update the Process tab status bar (thread-safe)."""
-        self.after(0, lambda: self._process_status.set(text or ""))
+        self.after(0, lambda: self._set_process_status(text or ""))
+
+    def _set_process_status(self, text):
+        self._process_status.set(text)
+        popup_status = getattr(self, "_process_popup_status", None)
+        if popup_status is not None:
+            try:
+                popup_status.set(text)
+            except tk.TclError:
+                self._process_popup_status = None
+
+    def _open_process_log(self):
+        """Show the processing/revert log in a separate window."""
+        win = getattr(self, "_process_popup", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    return
+            except tk.TclError:
+                pass
+
+        win = tk.Toplevel(self)
+        win.title("Downcharter+ — Processing Log")
+        win.configure(bg=BG)
+        win.geometry("700x420")
+        self._process_popup = win
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
+
+        top = tk.Frame(win, bg=SURFACE, padx=14, pady=8)
+        top.pack(fill="x")
+        status = tk.StringVar(value=self._process_status.get())
+        self._process_popup_status = status
+        tk.Label(top, textvariable=status, font=(MONO, 9, "bold"),
+                 fg=RED, bg=SURFACE, anchor="w").pack(side="left", fill="x", expand=True)
+        self._process_popup_cancel = StyledButton(
+            top, "✕  CANCEL", self._cancel_op, danger=True, width=120, height=34)
+        self._process_popup_cancel.pack(side="right")
+        self._process_popup_cancel.set_enabled(False)
+
+        log_frame = tk.Frame(win, bg=BG)
+        log_frame.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        scrollbar = tk.Scrollbar(log_frame, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        log = tk.Text(log_frame, font=(MONO, 9), bg=SURFACE, fg=FG2,
+                      insertbackground=FG, relief="flat", bd=8,
+                      state="disabled", wrap="word", selectbackground=BORDER2,
+                      yscrollcommand=scrollbar.set)
+        log.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=log.yview)
+        for tag, fg in (("ok", GREEN), ("err", RED), ("warn", YELLOW),
+                        ("info", FG), ("head", FG)):
+            log.tag_config(tag, foreground=fg,
+                           font=(MONO, 9, "bold") if tag == "head" else (MONO, 9))
+        self._process_popup_log = log
+        # Include anything already queued/written in the tab log.
+        try:
+            existing = self._process_log.get("1.0", "end-1c")
+            if existing:
+                log.config(state="normal")
+                log.insert("end", existing)
+                log.see("end")
+                log.config(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _set_process_popup_cancel_enabled(self, enabled):
+        button = getattr(self, "_process_popup_cancel", None)
+        if button is not None:
+            try:
+                if button.winfo_exists():
+                    button.set_enabled(enabled)
+            except tk.TclError:
+                self._process_popup_cancel = None
 
     def _cstatus(self, text):
         """Update the Convert tab status bar (thread-safe)."""
@@ -1042,7 +1181,17 @@ class App(tk.Tk):
 
     def _plog(self, text, tag=None):
         """Append to the Process tab log box (thread-safe)."""
-        self.after(0, lambda: self._tab_log(self._process_log, text, tag))
+        self.after(0, lambda: self._process_log_append(text, tag))
+
+    def _process_log_append(self, text, tag=None):
+        self._tab_log(self._process_log, text, tag)
+        log = getattr(self, "_process_popup_log", None)
+        if log is not None:
+            try:
+                if log.winfo_exists():
+                    self._tab_log(log, text, tag)
+            except tk.TclError:
+                self._process_popup_log = None
 
     def _clog(self, text, tag=None):
         """Append to the Convert tab log box (thread-safe)."""

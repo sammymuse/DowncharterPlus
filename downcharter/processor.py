@@ -353,7 +353,7 @@ def _diff_already_charted(events: list[AbsEvent], diff: str) -> bool:
     modifiers (base+5/base+6) are NOT gems: a .chart→.mid conversion can leave stray
     force markers in the lower-difficulty bands with no notes under them, which used
     to make us think the difficulty was authored and SKIP generating it."""
-    base = EXPERT_BASE + DIFF_OFFSET[diff]
+    base = EXPERT_BASE + DIFF_OFFSET[diff.lower()]
     lo, hi = base - 1, base + 4      # open (base-1) … Orange fret (base+4)
     for ev in events:
         if (ev.msg.type == "note_on" and ev.msg.velocity > 0
@@ -490,6 +490,7 @@ def process_midi(
     Returns statistics.
     """
 
+    diffs_to_gen = [str(d).lower() for d in diffs_to_gen]
     stats = {"vocal_cache_path": None}
     try:
         try:
@@ -1357,6 +1358,16 @@ def find_charts(folder: str) -> list[str]:
     return result
 
 
+def find_sngs(folder: str) -> list[str]:
+    """Find native YARG/Clone Hero packages recursively."""
+    result = []
+    for root, _, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(".sng"):
+                result.append(os.path.join(root, f))
+    return sorted(result)
+
+
 def _prepare_chart(path: str, log_fn) -> str | None:
     """Convert a .chart → .mid in place, back up .bak.chart and remove the original
     .chart (the game switches to using the .mid with venue/animations).
@@ -1435,6 +1446,9 @@ def process_folder(
     cancel: object | None = None,
     status_fn: Callable[[str], Any] | None = None,
     done_fn: Callable[[int, int, int], Any] | None = None,
+    do_sng: bool = True,
+    backup_sng: bool = True,
+    sng_backup_dir: str | None = None,
 ) -> None:
     # Hide in-game background images (background.png/jpg → .bak) - Venue sub-option.
     if do_hide_bg:
@@ -1444,12 +1458,16 @@ def process_folder(
     charts = find_charts(folder)
     converted = []
     for cpath in charts:
+        if cancel is not None and cancel.is_set():
+            log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+            break
         mp = _prepare_chart(cpath, log_fn)
         if mp:
             converted.append(os.path.abspath(mp))
 
     midis = find_midis(folder)
-    if not midis:
+    sngs = find_sngs(folder) if do_sng else []
+    if not midis and not sngs:
         log_fn("⚠  No .mid found.\n", "warn")
         if done_fn is not None:
             try:
@@ -1457,7 +1475,8 @@ def process_folder(
             except Exception as _se:
                 log_fn(f"done callback error: {_se}\n", "err")
         return
-    log_fn(f"→ {len(midis)} file(s)\n", "info")
+    log_fn(f"→ {len(midis)} MIDI file(s)" +
+           (f" + {len(sngs)} SNG package(s)" if sngs else "") + "\n", "info")
     errors = 0
     modified = 0
     skipped_songs = 0
@@ -1466,7 +1485,7 @@ def process_folder(
     groove_fails: list[str] = []   # "song: PART DIFF groove X% (< Y%)"
     error_log: list[str] = []      # "song: <exception + traceback>"
     conv_set = set(converted)
-    total = len(midis)
+    total = len(midis) + len(sngs)
     for idx, path in enumerate(midis):
         if cancel is not None and cancel.is_set():
             log_fn("\n  ⚡ Cancelled by user.\n", "warn")
@@ -1568,6 +1587,41 @@ def process_folder(
             log_fn(f"  ✗ {name}: {e}\n", "err")
             log_fn(tb, "err")
 
+    # Native SNGs are processed after the existing MIDI/chart pass. They remain
+    # individual package transactions, while callbacks report one combined total.
+    if sngs:
+        from .sng import process_sng
+        for sidx, path in enumerate(sngs):
+            if cancel is not None and cancel.is_set():
+                log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+                break
+            name = os.path.relpath(path, folder)
+            if status_fn is not None:
+                try:
+                    status_fn(f"{len(midis) + sidx + 1}/{total}  {name}")
+                except Exception as _se:
+                    log_fn(f"status error: {_se}\n", "err")
+            try:
+                result = process_sng(path, diffs_to_gen, log_fn=log_fn,
+                                     do_expert_plus=do_expert_plus,
+                                     threshold_ms=threshold_ms, cancel=cancel,
+                                     backup=backup_sng,
+                                     backup_dir=sng_backup_dir)
+                state = result.get("status")
+                if state == "cancelled":
+                    break
+                if state == "skipped":
+                    skipped_songs += 1
+                else:
+                    modified += 1
+            except Exception as e:
+                errors += 1
+                import traceback
+                tb = traceback.format_exc()
+                error_log.append(f"{name}: {e}\n{tb}")
+                log_fn(f"  ✗ {name}: {e}\n", "err")
+                log_fn(tb, "err")
+
     # ── Done callback ──────────────────────────────────────────────────────────
     if done_fn is not None:
         try:
@@ -1658,9 +1712,22 @@ def export_venue_to_mid(mid_path: str, dst_path: str | None = None) -> str | Non
 def revert_folder(folder: str, log_fn,
                   cancel: object | None = None,
                   status_fn: Callable[[str], Any] | None = None,
-                  done_fn: Callable[[int], Any] | None = None) -> None:
+                  done_fn: Callable[[int], Any] | None = None,
+                  sng_backup_dir: str | None = None) -> None:
     reverted = 0
-    for root, _, files in os.walk(folder):
+    chart_restored: set[str] = set()
+    backup_root = (os.path.normcase(os.path.realpath(os.path.abspath(sng_backup_dir)))
+                   if sng_backup_dir else None)
+    scan_root = os.path.normcase(os.path.realpath(os.path.abspath(folder)))
+    for root, dirs, files in os.walk(folder):
+        # A user may choose a backup folder inside the song tree. Keep it out
+        # of traversal so its artifacts are never treated as source content.
+        if backup_root and backup_root != scan_root:
+            dirs[:] = [d for d in dirs if os.path.normcase(os.path.realpath(
+                os.path.join(root, d))) != backup_root]
+        if cancel is not None and cancel.is_set():
+            log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+            break
         rel = os.path.relpath(root, folder)
         if status_fn is not None:
             try:
@@ -1668,6 +1735,9 @@ def revert_folder(folder: str, log_fn,
             except Exception as _se:
                 log_fn(f"status error: {_se}\n", "err")
         for f in files:
+            if cancel is not None and cancel.is_set():
+                log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+                break
             name, ext = os.path.splitext(f)
             if (name.lower() in (_BG_HIDDEN_STEM, "background.bak")
                     and ext.lower() in _BG_EXTS):
@@ -1719,6 +1789,21 @@ def revert_folder(folder: str, log_fn,
                     os.rename(backup, original)
                     reverted += 1
                     log_fn(f"  ↩ {os.path.relpath(original, folder)}\n", "ok")
+                except Exception as e:
+                    log_fn(f"  ✗ {f}: {e}\n", "err")
+            elif f.lower().endswith(".sng"):
+                original = os.path.join(root, f)
+                if original in chart_restored:
+                    continue
+                try:
+                    from .sng import restore_chart_sng
+                    if restore_chart_sng(original, sng_backup_dir, cancel):
+                        chart_restored.add(original)
+                        reverted += 1
+                        log_fn(f"  ↩ {os.path.relpath(original, folder)} (chart only)\n", "ok")
+                except InterruptedError:
+                    log_fn("\n  ⚡ Cancelled by user.\n", "warn")
+                    break
                 except Exception as e:
                     log_fn(f"  ✗ {f}: {e}\n", "err")
     if reverted == 0:
