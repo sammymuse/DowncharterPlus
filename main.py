@@ -360,6 +360,8 @@ class App(tk.Tk):
         self._folder_lbl.pack(side="left", fill="x", expand=True)
         StyledButton(fr, "  OPEN…", self._pick_folder, width=90, height=30).pack(
             side="right", padx=(8, 0))
+        StyledButton(fr, "SHOW LOG", self._open_process_log,
+                     width=90, height=30).pack(side="right", padx=(8, 0))
 
         tk.Frame(p_ctrl, bg=BORDER, height=1).pack(fill="x", pady=(0, 10))
         self._lbl("GENERATE DIFFICULTIES  (Guitar · Bass · Keys · Drums)", p_ctrl).pack(anchor="w", pady=(0, 6))
@@ -622,6 +624,7 @@ class App(tk.Tk):
                 and not vocal_sep and not do_sng):
             self._plog("⚠  Nothing selected.\n", "warn"); return
 
+        self._open_process_log()
         self._plog("── PROCESS ──────────────────────────────\n", "head")
         if xp:    self._plog(f"  Expert+: {1000/ms:.1f} nps\n")
         if diffs: self._plog(f"  Diffs: {', '.join(diffs)}\n")
@@ -637,6 +640,7 @@ class App(tk.Tk):
         self._cancel.clear()
         self._btn_cancel.pack(side="right")
         self._btn_cancel.set_enabled(True)
+        self._set_process_popup_cancel_enabled(True)
 
         def task():
             try:
@@ -663,6 +667,7 @@ class App(tk.Tk):
                 self.after(0, lambda: self._btn_conv.set_enabled(True))
                 self.after(0, lambda: self._btn_rev.set_enabled(True))
                 self.after(0, lambda: self._btn_cancel.pack_forget())
+                self.after(0, lambda: self._set_process_popup_cancel_enabled(False))
                 self.after(0, self._cancel.clear)
                 self._plog("\n")
 
@@ -672,6 +677,7 @@ class App(tk.Tk):
         """Cancel the current process or revert operation."""
         self._cancel.set()
         self._btn_cancel.pack_forget()
+        self._set_process_popup_cancel_enabled(False)
         self._plog("\n  ⚡ Cancelling… (will stop after the current song)\n", "warn")
 
     def _cancel_conv(self):
@@ -682,12 +688,14 @@ class App(tk.Tk):
 
     def _run_revert(self):
         if not self._folder: return
+        self._open_process_log()
         sng_backup_dir = self._sng_backup_dir.get() or None
         self._plog("── REVERT ───────────────────────────────\n", "head")
         self._btn_conv.set_enabled(False); self._btn_rev.set_enabled(False)
         self._cancel.clear()
         self._btn_cancel.pack(side="right")
         self._btn_cancel.set_enabled(True)
+        self._set_process_popup_cancel_enabled(True)
 
         def task():
             try:
@@ -705,6 +713,7 @@ class App(tk.Tk):
                 self.after(0, lambda: self._btn_conv.set_enabled(True))
                 self.after(0, lambda: self._btn_rev.set_enabled(True))
                 self.after(0, lambda: self._btn_cancel.pack_forget())
+                self.after(0, lambda: self._set_process_popup_cancel_enabled(False))
                 self.after(0, self._cancel.clear)
                 self._plog("\n")
 
@@ -1090,7 +1099,81 @@ class App(tk.Tk):
 
     def _pstatus(self, text):
         """Update the Process tab status bar (thread-safe)."""
-        self.after(0, lambda: self._process_status.set(text or ""))
+        self.after(0, lambda: self._set_process_status(text or ""))
+
+    def _set_process_status(self, text):
+        self._process_status.set(text)
+        popup_status = getattr(self, "_process_popup_status", None)
+        if popup_status is not None:
+            try:
+                popup_status.set(text)
+            except tk.TclError:
+                self._process_popup_status = None
+
+    def _open_process_log(self):
+        """Show the processing/revert log in a separate window."""
+        win = getattr(self, "_process_popup", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    return
+            except tk.TclError:
+                pass
+
+        win = tk.Toplevel(self)
+        win.title("Downcharter+ — Processing Log")
+        win.configure(bg=BG)
+        win.geometry("700x420")
+        self._process_popup = win
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
+
+        top = tk.Frame(win, bg=SURFACE, padx=14, pady=8)
+        top.pack(fill="x")
+        status = tk.StringVar(value=self._process_status.get())
+        self._process_popup_status = status
+        tk.Label(top, textvariable=status, font=(MONO, 9, "bold"),
+                 fg=RED, bg=SURFACE, anchor="w").pack(side="left", fill="x", expand=True)
+        self._process_popup_cancel = StyledButton(
+            top, "✕  CANCEL", self._cancel_op, danger=True, width=120, height=34)
+        self._process_popup_cancel.pack(side="right")
+        self._process_popup_cancel.set_enabled(False)
+
+        log_frame = tk.Frame(win, bg=BG)
+        log_frame.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        scrollbar = tk.Scrollbar(log_frame, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        log = tk.Text(log_frame, font=(MONO, 9), bg=SURFACE, fg=FG2,
+                      insertbackground=FG, relief="flat", bd=8,
+                      state="disabled", wrap="word", selectbackground=BORDER2,
+                      yscrollcommand=scrollbar.set)
+        log.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=log.yview)
+        for tag, fg in (("ok", GREEN), ("err", RED), ("warn", YELLOW),
+                        ("info", FG), ("head", FG)):
+            log.tag_config(tag, foreground=fg,
+                           font=(MONO, 9, "bold") if tag == "head" else (MONO, 9))
+        self._process_popup_log = log
+        # Include anything already queued/written in the tab log.
+        try:
+            existing = self._process_log.get("1.0", "end-1c")
+            if existing:
+                log.config(state="normal")
+                log.insert("end", existing)
+                log.see("end")
+                log.config(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _set_process_popup_cancel_enabled(self, enabled):
+        button = getattr(self, "_process_popup_cancel", None)
+        if button is not None:
+            try:
+                if button.winfo_exists():
+                    button.set_enabled(enabled)
+            except tk.TclError:
+                self._process_popup_cancel = None
 
     def _cstatus(self, text):
         """Update the Convert tab status bar (thread-safe)."""
@@ -1098,7 +1181,17 @@ class App(tk.Tk):
 
     def _plog(self, text, tag=None):
         """Append to the Process tab log box (thread-safe)."""
-        self.after(0, lambda: self._tab_log(self._process_log, text, tag))
+        self.after(0, lambda: self._process_log_append(text, tag))
+
+    def _process_log_append(self, text, tag=None):
+        self._tab_log(self._process_log, text, tag)
+        log = getattr(self, "_process_popup_log", None)
+        if log is not None:
+            try:
+                if log.winfo_exists():
+                    self._tab_log(log, text, tag)
+            except tk.TclError:
+                self._process_popup_log = None
 
     def _clog(self, text, tag=None):
         """Append to the Convert tab log box (thread-safe)."""
