@@ -158,6 +158,54 @@ def test_midi_sng_keeps_authored_easy_notes_when_generating_other_tiers(tmp_path
         assert {60, 72, 84, 96} <= pitches
 
 
+def test_sng_preserves_phase_shift_sysex_octets_and_backup_restore(tmp_path):
+    import io
+
+    # Mido can write a valid 7-bit sysex. Replace one payload octet with the
+    # Phase Shift 0xFF marker found in real charts, leaving the final 0x7F too.
+    mid = mido.MidiFile(file=io.BytesIO(_expert_only_midi_bytes()))
+    guitar = next(t for t in mid.tracks if (t.name or "").upper() == "PART GUITAR")
+    guitar.insert(1, mido.Message("sysex", data=[0x50, 0x53, 0, 0, 0x7F, 0x7F]))
+    authored = io.BytesIO()
+    mid.save(file=authored)
+    original_midi = authored.getvalue().replace(
+        b"\xf0\x07\x50\x53\x00\x00\x7f\x7f\xf7",
+        b"\xf0\x07\x50\x53\x00\x00\xff\x7f\xf7", 1)
+    sysex_octets = b"\xf0\x07\x50\x53\x00\x00\xff\x7f\xf7"
+    assert sysex_octets in original_midi
+
+    path = tmp_path / "phase-shift.sng"
+    path.write_bytes(sng.pack_sng([("name", "Phase Shift")], {
+        "notes.mid": original_midi, "song.ogg": b"audio"}))
+    result = sng.process_sng(str(path), ["Easy", "Medium", "Hard"],
+                             do_expert_plus=False)
+    assert result["status"] == "processed"
+    assert sysex_octets in sng.read_sng(str(path)).files["notes.mid"]
+
+    assert sng.restore_chart_sng(str(path), str(tmp_path))
+    restored = sng.read_sng(str(path)).files["notes.mid"]
+    assert restored == original_midi
+
+
+@pytest.mark.parametrize("track_name", ["PART GUITAR", "TEXT EVENTS"])
+def test_sng_rejects_invalid_channel_data_without_rewriting_package(tmp_path, track_name):
+    # A high-bit byte where a channel data byte belongs is malformed MIDI.
+    # Replacing it with 0x7F (mido clip=True) would silently rewrite authored data.
+    name = track_name.encode("ascii")
+    track = (b"\x00\xff\x03" + bytes([len(name)]) + name
+             + b"\x00\x90\x3c\x64\x01\x90\x3d\xff\x00\xff\x2f\x00")
+    raw_midi = (b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0"
+                + b"MTrk" + len(track).to_bytes(4, "big") + track)
+    path = tmp_path / "bad-data.sng"
+    path.write_bytes(sng.pack_sng([("name", "Bad MIDI")], {
+        "notes.mid": raw_midi, "song.ogg": b"audio"}))
+    before = path.read_bytes()
+
+    with pytest.raises((ValueError, OSError)):
+        sng.process_sng(str(path), ["Easy"], do_expert_plus=False)
+    assert path.read_bytes() == before
+
+
 def test_chart_sng_generates_tiers_in_place_and_keeps_chart_authorship(tmp_path):
     path = tmp_path / "chart-sparse.sng"
     source_chart = _sparse_chart()

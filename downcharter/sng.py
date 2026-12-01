@@ -21,6 +21,7 @@ import os
 import re
 import struct
 import tempfile
+import threading
 import shutil
 import hashlib
 import stat
@@ -33,6 +34,7 @@ from . import ps3build as _ps3
 _parse_song_ini = _ps3._parse_song_ini
 _find_one = _ps3._find_one
 _sanitize_shortname = _ps3._sanitize_shortname
+_MIDO_SYSEX_CHECK_LOCK = threading.RLock()
 
 # Windows-invalid filename characters + trailing space/dot
 _INVALID_PATH_CHARS = re.compile("[<>:\"|?*]+")
@@ -508,8 +510,6 @@ def _missing_requested_diffs(source_path: str, is_chart: bool,
     import mido
     from .midi_utils import to_abs
     from .constants import TRACK_TYPES
-    # A source which mido cannot parse without clipping must not be rewritten:
-    # clipping could alter Phase Shift sysex and unrelated payload bytes.
     mid = mido.MidiFile(source_path)
     windows = {"expert": (95, 100), "easy": (59, 64),
                "medium": (71, 76), "hard": (83, 88)}
@@ -934,7 +934,7 @@ def _append_chart_difficulties(chart_path: str, processed_mid: str,
         out.write(updated)
 
 
-def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
+def _process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
                 do_expert_plus: bool = True, threshold_ms: float = 125.0,
                 cancel=None, backup: bool = True, backup_dir: str | None = None) -> dict:
     """Add selected missing MIDI difficulties in one SNG, preserving every other entry.
@@ -1067,3 +1067,90 @@ def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
     log("  ✓ SNG updated atomically\n", "ok")
     return {"status": "processed", "generated_diffs": list(diffs_to_gen),
             "backup_path": backup_path if backup else None, "stats": stats}
+
+
+def process_sng(path: str, diffs_to_gen: list[str], *, log_fn=None,
+                do_expert_plus: bool = True, threshold_ms: float = 125.0,
+                cancel=None, backup: bool = True, backup_dir: str | None = None) -> dict:
+    """Process an SNG while retaining Phase Shift's non-standard sysex bytes.
+
+    Mido validates sysex payloads as 7-bit MIDI data. Phase Shift stores 0xFF
+    in those payloads; temporarily allow byte values through Mido's *sysex
+    data* validator for the duration of this complete read/merge/write flow.
+    Other MIDI fields keep their normal validation.
+    """
+    import mido.messages.checks as checks
+    import mido.midifiles.midifiles as midifiles
+
+    # Other threads continue to use Mido's normal validation while this
+    # operation accepts the extended bytes in Phase Shift messages.
+    with _MIDO_SYSEX_CHECK_LOCK:
+        original_check = checks._CHECKS["data"]
+        original_read_track = midifiles.read_track
+        owner_thread = threading.get_ident()
+
+        def check_sysex_octets(data):
+            if threading.get_ident() != owner_thread:
+                return original_check(data)
+            for value in data:
+                if not isinstance(value, int) or not 0 <= value <= 255:
+                    raise ValueError("sysex data byte must be in range 0..255")
+
+        checks._CHECKS["data"] = check_sysex_octets
+
+        def read_track_preserving_channel_running_status(infile, debug=False, clip=False):
+            # Some SNG MIDI tracks place a Phase Shift sysex between events
+            # encoded with channel running status. Mido treats F0/F7 as the new
+            # running status, then consumes following channel bytes as sysex
+            # lengths. Keep the last channel status across sysex events.
+            if threading.get_ident() != owner_thread:
+                return original_read_track(infile, debug=debug, clip=clip)
+            from mido.midifiles.midifiles import (
+                MidiTrack, read_chunk_header, read_variable_int, read_byte,
+                read_meta_message, read_sysex, read_message, _dbg,
+            )
+            track = MidiTrack()
+            name, size = read_chunk_header(infile)
+            if name != b"MTrk":
+                raise OSError("no MTrk header at start of track")
+            if debug:
+                _dbg(f"-> size={size}"); _dbg()
+            start = infile.tell()
+            last_status = None
+            while infile.tell() - start < size:
+                if debug: _dbg("Message:")
+                delta = read_variable_int(infile)
+                if debug: _dbg(f"-> delta={delta}")
+                status_byte = read_byte(infile)
+                if status_byte < 0x80:
+                    if last_status is None:
+                        raise OSError("running status without last_status")
+                    peek_data = [status_byte]
+                    status_byte = last_status
+                else:
+                    peek_data = []
+                    # System exclusive messages don't replace channel running
+                    # status in these files. Meta messages never replace it.
+                    if status_byte != 0xff and status_byte not in (0xf0, 0xf7):
+                        last_status = status_byte
+                if status_byte == 0xff:
+                    msg = read_meta_message(infile, delta)
+                elif status_byte in (0xf0, 0xf7):
+                    msg = read_sysex(infile, delta, clip)
+                else:
+                    msg = read_message(infile, status_byte, peek_data, delta, clip)
+                track.append(msg)
+                if debug: _dbg(f"-> {msg!r}"); _dbg()
+            if infile.tell() - start != size:
+                raise OSError("track size mismatch")
+            return track
+
+        midifiles.read_track = read_track_preserving_channel_running_status
+        try:
+            return _process_sng(path, diffs_to_gen, log_fn=log_fn,
+                                do_expert_plus=do_expert_plus,
+                                threshold_ms=threshold_ms, cancel=cancel,
+                                backup=backup, backup_dir=backup_dir)
+        finally:
+            checks._CHECKS["data"] = original_check
+            midifiles.read_track = original_read_track
