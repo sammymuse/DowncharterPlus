@@ -11,7 +11,8 @@ import json
 # Add the current folder to the path so the downcharter package can be imported
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from downcharter.processor import process_folder, revert_folder, find_midis, find_charts
+from downcharter.processor import (process_folder, revert_folder, find_midis,
+                                   find_charts, find_sngs)
 
 # ── Palette ───────────────────────────────────────────────────────────────────
 BG      = "#0a0a0a"
@@ -274,6 +275,8 @@ class App(tk.Tk):
         self._do_lipsync     = tk.BooleanVar(value=cfg.get("lipsync", True))       # talkies
         self._do_lipsync_trk = tk.BooleanVar(value=cfg.get("lipsync_track", True))   # LIPSYNC1 viseme track
         self._do_vocal_sep   = tk.BooleanVar(value=cfg.get("vocal_sep", True))
+        self._do_sng         = tk.BooleanVar(value=cfg.get("process_sng", True))
+        self._do_sng_backup  = tk.BooleanVar(value=cfg.get("backup_sng", True))
         self._pp_style       = tk.StringVar(value=cfg.get("pp_style", "authored"))  # hidden (no GUI widget, settings.json only)
         # ── Convert tab (native PS3 package generation) ──
         self._conv_folder = cfg.get("conv_folder", "") or ""
@@ -287,7 +290,7 @@ class App(tk.Tk):
                     self._do_medium, self._do_easy, self._do_venue, self._do_export_venue,
                     self._do_drum_anim,
                     self._do_hide_bg, self._do_lipsync, self._do_lipsync_trk,
-                    self._do_vocal_sep,
+                    self._do_vocal_sep, self._do_sng, self._do_sng_backup,
                     self._pp_style,
                     self._conv_pedal, self._do_sng_preserve_dirs):
             var.trace_add("write", lambda *_: self._save_settings())
@@ -401,6 +404,10 @@ class App(tk.Tk):
                   self._do_hide_bg, color=RED, width=360, height=28).pack(anchor="w", pady=(0, 6))
         CheckTile(p_ctrl, "Vocal separation  (MDX-NET)  (recommended for talkies)",
                   self._do_vocal_sep, color=RED, width=520, height=28).pack(anchor="w", pady=(0, 6))
+        CheckTile(p_ctrl, "Process native .sng packages",
+                  self._do_sng, color=RED, width=360, height=28).pack(anchor="w", pady=(0, 6))
+        CheckTile(p_ctrl, "Back up original .sng before processing",
+                  self._do_sng_backup, color=RED, width=440, height=28).pack(anchor="w", pady=(0, 6))
 
         tk.Frame(p_ctrl, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
         btn_row = tk.Frame(p_ctrl, bg=BG)
@@ -479,6 +486,8 @@ class App(tk.Tk):
             "lipsync":      bool(self._do_lipsync.get()),
             "lipsync_track": bool(self._do_lipsync_trk.get()),
             "vocal_sep":     bool(self._do_vocal_sep.get()),
+            "process_sng":   bool(self._do_sng.get()),
+            "backup_sng":    bool(self._do_sng_backup.get()),
             "pp_style":      self._pp_style.get(),
             "conv_folder":        self._conv_folder,
             "conv_out":           self._conv_out,
@@ -549,8 +558,10 @@ class App(tk.Tk):
         self._btn_rev.set_enabled(True)
         n_mid = len(find_midis(folder))
         n_chart = len(find_charts(folder))
+        n_sng = len(find_sngs(folder))
         extra = f" (+{n_chart} .chart)" if n_chart else ""
-        self._plog(f"Folder: {folder}\n  {n_mid} file(s){extra}\n\n", "info")
+        sng_extra = f" · {n_sng} .sng" if n_sng else ""
+        self._plog(f"Folder: {folder}\n  {n_mid} MIDI file(s){extra}{sng_extra}\n\n", "info")
 
     def _run_convert(self):
         if not self._folder: return
@@ -595,6 +606,8 @@ class App(tk.Tk):
                                export_venue=self._do_export_venue.get(),
                                pp_style=pp_style,
                                do_vocal_sep=vocal_sep,
+                               do_sng=self._do_sng.get(),
+                               backup_sng=self._do_sng_backup.get(),
                                cancel=self._cancel,
                                status_fn=lambda t: self._pstatus(f"Processing:  {t}"),
                                done_fn=lambda ok, err, tot: self._pstatus(

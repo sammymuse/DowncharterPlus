@@ -15,8 +15,9 @@ Chart reducer, venue generator and native Rock Band 3 packager for
 [YARG](https://yarg.in/), [Rock Band 3](https://en.wikipedia.org/wiki/Rock_Band_3)
 and [Clone Hero](https://clonehero.net/).
 
-Most customs ship with only an Expert chart. Downcharter+ takes that `.mid` or
-`.chart` and fills in the rest: the lower difficulties for every instrument, a
+Most customs ship with only an Expert chart. Downcharter+ takes a `.mid`,
+`.chart`, or native `.sng` package and fills in missing lower difficulties for
+each instrument. For folder-based charts it can also generate a
 venue with camera and lights, character animations, talky vocals from the
 lyrics, and lipsync. It then packages the result natively for the
 platform you play on — a PS3/RPCS3 folder, an Xbox 360 CON, or a YARG/Clone
@@ -150,10 +151,13 @@ know before it ships.
 3. Run **`Downcharter+.exe`** — no Python install needed.
 
 ### In the app
-1. **Open…** → pick the folder with your charts (subfolders included).
+1. **Open…** → pick the folder with your charts or `.sng` packages (subfolders included).
 2. Toggle what to generate: Expert+, difficulties (Hard/Medium/Easy), venue, drum
    animations, lipsync and talkies, hide in-game background.
-3. **Process folder** — originals are backed up as `.bak.mid` / `.bak.chart`.
+3. **Process folder** — folder-based originals are backed up as `.bak.mid` / `.bak.chart`.
+   For `.sng` packages, only missing selected difficulties are added; existing
+   difficulties and the other embedded files are preserved. Enable the SNG backup
+   option if you want to revert packages later.
 4. **Convert** — pick PS3 folder, CON or `.sng` and the pedal variant (1×/2×).
 5. Changed your mind? **Revert** restores the originals.
 
@@ -210,7 +214,7 @@ downcharter/         engine package
   convert.py           RB conversion chain (open notes, sanitize, fixups, pad)
   ps3build.py          PS3/RPCS3 folder builder (+ songs.dta from song.ini)
   stfs.py              Xbox 360 CON/STFS packer
-  sng.py               YARG/CH .sng packer
+  sng.py               YARG/CH .sng reader and packer
   validate.py          pre-pack RB3 crash-class checks (non-fatal)
   mogg.py              .mogg builder (stems → multichannel, 44.1 kHz)
   art.py               .png_ps3/.png_xbox album art (DXT1)
